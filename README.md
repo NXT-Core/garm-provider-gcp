@@ -206,6 +206,16 @@ To this end, this provider supports the following extra specs schema:
                     }
                 }
             }
+        },
+        "spot": {
+            "type": "boolean",
+            "description": "Create the VM with the SPOT provisioning model. Preempted instances are deleted."
+        },
+        "max_run_duration": {
+            "type": "integer",
+            "description": "Run time limit for the VM in seconds (30 to 10368000). Compute Engine deletes the VM when the limit is reached.",
+            "minimum": 30,
+            "maximum": 10368000
         }
     },
     "additionalProperties": false
@@ -247,3 +257,24 @@ garm-cli pool update --extra-specs='{"disksize" : 100}' <POOL_ID>
 You can also set a spec when creating a new pool, using the same flag.
 
 Workers in that pool will be created taking into account the specs you set on the pool.
+
+### Spot VMs and a run time limit
+
+Set `"spot": true` to create a pool's runners as [Spot VMs](https://cloud.google.com/compute/docs/instances/spot). They cost less than standard VMs, but Compute Engine can preempt them at any time. The provider creates them with the termination action `DELETE`, so a preempted runner is deleted rather than stopped. Jobs running on it are interrupted.
+
+`max_run_duration` limits how long each VM runs, in seconds, so a runner that hangs does not keep running. When the limit is reached, Compute Engine deletes the VM. It works for Spot and standard VMs; on standard VMs the provider sets the termination action `DELETE` with it. The value must be between 30 and 10368000 (120 days). Without it, VMs have no run time limit. See [Limit the run time of a VM](https://cloud.google.com/compute/docs/instances/limit-vm-runtime) for details.
+
+Extra specs for a pool of Spot VMs that run for at most six hours:
+
+```json
+{
+    "spot": true,
+    "max_run_duration": 21600
+}
+```
+
+To set them on an existing pool:
+
+```bash
+garm-cli pool update --extra-specs='{"spot": true, "max_run_duration": 21600}' <POOL_ID>
+```

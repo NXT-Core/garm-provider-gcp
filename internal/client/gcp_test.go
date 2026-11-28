@@ -29,6 +29,7 @@ import (
 	"github.com/googleapis/gax-go/v2/apierror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/protobuf/proto"
 )
@@ -188,6 +189,187 @@ func TestCreateInstanceWindows(t *testing.T) {
 		assert.Equal(t, *expectedInstance.Metadata.Items[key].Value, *value.Value)
 	}
 	mockClient.AssertExpectations(t)
+}
+
+func TestCreateInstanceScheduling(t *testing.T) {
+	tests := []struct {
+		name               string
+		spot               bool
+		maxRunDuration     int64
+		expectedScheduling *computepb.Scheduling
+	}{
+		{
+			name:               "Standard",
+			expectedScheduling: nil,
+		},
+		{
+			// Spec validation rejects this combination; the client ignores it.
+			name:           "StandardWithMaxRunDuration",
+			maxRunDuration: 3600,
+			expectedScheduling: &computepb.Scheduling{
+				InstanceTerminationAction: proto.String("DELETE"),
+				MaxRunDuration: &computepb.Duration{
+					Seconds: proto.Int64(3600),
+				},
+			},
+		},
+		{
+			name: "Spot",
+			spot: true,
+			expectedScheduling: &computepb.Scheduling{
+				ProvisioningModel:         proto.String("SPOT"),
+				InstanceTerminationAction: proto.String("DELETE"),
+				AutomaticRestart:          proto.Bool(false),
+				OnHostMaintenance:         proto.String("TERMINATE"),
+			},
+		},
+		{
+			name:           "SpotWithMaxRunDuration",
+			spot:           true,
+			maxRunDuration: 3600,
+			expectedScheduling: &computepb.Scheduling{
+				ProvisioningModel:         proto.String("SPOT"),
+				InstanceTerminationAction: proto.String("DELETE"),
+				AutomaticRestart:          proto.Bool(false),
+				OnHostMaintenance:         proto.String("TERMINATE"),
+				MaxRunDuration: &computepb.Duration{
+					Seconds: proto.Int64(3600),
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockClient := new(MockGcpClient)
+			WaitOp = func(op *compute.Operation, ctx context.Context, opts ...gax.CallOption) error {
+				return nil
+			}
+			gcpCli := &GcpCli{
+				cfg: &config.Config{
+					Zone:         "europe-west1-d",
+					ProjectId:    "my-project",
+					NetworkID:    "my-network",
+					SubnetworkID: "my-subnetwork",
+				},
+				client: mockClient,
+			}
+
+			var insertReq *computepb.InsertInstanceRequest
+			mockClient.On("Insert", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				insertReq = args.Get(1).(*computepb.InsertInstanceRequest)
+			}).Return(&compute.Operation{}, nil)
+			spec.DefaultCloudConfigFunc = func(bootstrapParams params.BootstrapInstance, tools params.RunnerApplicationDownload, runnerName string) (string, error) {
+				return "MockUserData", nil
+			}
+
+			runnerSpec := &spec.RunnerSpec{
+				Zone:           "europe-west1-d",
+				NetworkID:      "my-network",
+				SubnetworkID:   "my-subnetwork",
+				ControllerID:   "my-controller",
+				NicType:        "VIRTIO_NET",
+				DiskSize:       50,
+				CustomLabels:   map[string]string{"key1": "value1"},
+				Spot:           tt.spot,
+				MaxRunDuration: tt.maxRunDuration,
+				BootstrapParams: params.BootstrapInstance{
+					Name:   "garm-instance",
+					Flavor: "n1-standard-1",
+					Image:  "projects/garm-testing/global/images/garm-image",
+					OSType: params.Linux,
+					OSArch: "amd64",
+				},
+			}
+
+			_, err := gcpCli.CreateInstance(context.Background(), runnerSpec)
+			require.NoError(t, err)
+			require.NotNil(t, insertReq)
+			scheduling := insertReq.InstanceResource.Scheduling
+			if tt.expectedScheduling == nil {
+				require.Nil(t, scheduling)
+			} else {
+				require.True(t, proto.Equal(tt.expectedScheduling, scheduling), "unexpected scheduling: %v", scheduling)
+			}
+			mockClient.AssertExpectations(t)
+		})
+	}
+}
+
+func TestCreateInstanceRegionalSpotMaxRunDuration(t *testing.T) {
+	ctx := context.Background()
+	mockClient := new(MockGcpClient)
+	mockRegionalClient := new(MockRegionalGcpClient)
+	WaitOp = func(op *compute.Operation, ctx context.Context, opts ...gax.CallOption) error {
+		return nil
+	}
+	gcpCli := &GcpCli{
+		cfg: &config.Config{
+			Zone:                    "us-central1-a",
+			ProjectId:               "my-project",
+			NetworkID:               "my-network",
+			SubnetworkID:            "my-subnetwork",
+			EnableRegionalPlacement: true,
+		},
+		client:       mockClient,
+		regionClient: mockRegionalClient,
+	}
+	spec.DefaultCloudConfigFunc = func(bootstrapParams params.BootstrapInstance, tools params.RunnerApplicationDownload, runnerName string) (string, error) {
+		return "MockUserData", nil
+	}
+
+	notFound, _ := apierror.FromError(&googleapi.Error{
+		Code: 404,
+	})
+	created := &computepb.Instance{
+		Name: proto.String("garm-instance"),
+		Labels: map[string]string{
+			"key1":                      "value1",
+			util.RegionalPlacementLabel: "true",
+		},
+	}
+	var bulkInsertReq *computepb.BulkInsertRegionInstanceRequest
+	// The instance does not exist before the bulk insert and exists after it.
+	mockClient.On("Get", mock.Anything, mock.Anything, mock.Anything).Return((*computepb.Instance)(nil), notFound).Once()
+	mockRegionalClient.On("BulkInsert", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		bulkInsertReq = args.Get(1).(*computepb.BulkInsertRegionInstanceRequest)
+	}).Return(&compute.Operation{}, nil).Once()
+	mockClient.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(created, nil).Once()
+
+	runnerSpec := &spec.RunnerSpec{
+		Zone:         "us-central1-a",
+		NetworkID:    "my-network",
+		SubnetworkID: "my-subnetwork",
+		ControllerID: "my-controller",
+		NicType:      "VIRTIO_NET",
+		DiskSize:     50,
+		CustomLabels: map[string]string{"key1": "value1"},
+		RegionalPlacement: &spec.RegionalPlacement{
+			Zones: []string{"us-central1-a"},
+		},
+		Spot:           true,
+		MaxRunDuration: 7200,
+		BootstrapParams: params.BootstrapInstance{
+			Name:   "garm-instance",
+			Flavor: "n1-standard-1",
+			Image:  "projects/garm-testing/global/images/garm-image",
+			OSType: params.Linux,
+			OSArch: "amd64",
+		},
+	}
+
+	_, err := gcpCli.CreateInstance(ctx, runnerSpec)
+	require.NoError(t, err)
+	require.NotNil(t, bulkInsertReq)
+	scheduling := bulkInsertReq.BulkInsertInstanceResourceResource.InstanceProperties.Scheduling
+	require.NotNil(t, scheduling)
+	require.Equal(t, "SPOT", scheduling.GetProvisioningModel())
+	require.Equal(t, "DELETE", scheduling.GetInstanceTerminationAction())
+	require.False(t, scheduling.GetAutomaticRestart())
+	require.Equal(t, "TERMINATE", scheduling.GetOnHostMaintenance())
+	require.EqualValues(t, 7200, scheduling.GetMaxRunDuration().GetSeconds())
+	mockClient.AssertExpectations(t)
+	mockRegionalClient.AssertExpectations(t)
 }
 
 func TestGetInstance(t *testing.T) {

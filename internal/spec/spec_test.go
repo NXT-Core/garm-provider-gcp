@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"cloud.google.com/go/compute/apiv1/computepb"
+	"github.com/cloudbase/garm-provider-common/params"
+	"github.com/cloudbase/garm-provider-gcp/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -52,6 +54,7 @@ func TestJsonSchemaValidation(t *testing.T) {
 				"enable_boot_debug": true,
 				"disable_updates": false,
 				"spot": true,
+				"max_run_duration": 3600,
 				"runner_install_template": "IyEvYmluL2Jhc2gKZWNobyBJbnN0YWxsaW5nIHJ1bm5lci4uLg==", "pre_install_scripts": {"setup.sh": "IyEvYmluL2Jhc2gKZWNobyBTZXR1cCBzY3JpcHQuLi4="}, "extra_context": {"key": "value"}
 				}`),
 			errString: "",
@@ -191,6 +194,20 @@ func TestJsonSchemaValidation(t *testing.T) {
 			errString: "",
 		},
 		{
+			name: "Specs just with spot",
+			input: json.RawMessage(`{
+				"spot": true
+			}`),
+			errString: "",
+		},
+		{
+			name: "Specs just with max_run_duration",
+			input: json.RawMessage(`{
+				"max_run_duration": 3600
+			}`),
+			errString: "",
+		},
+		{
 			name: "Invalid input for display_device - wrong data type",
 			input: json.RawMessage(`{
 				"display_device": "true"
@@ -289,6 +306,34 @@ func TestJsonSchemaValidation(t *testing.T) {
 			errString: "schema validation failed: [regional_placement: Invalid type. Expected: object, given: string]",
 		},
 		{
+			name: "Invalid input for spot - wrong data type",
+			input: json.RawMessage(`{
+				"spot": "true"
+			}`),
+			errString: "schema validation failed: [spot: Invalid type. Expected: boolean, given: string]",
+		},
+		{
+			name: "Invalid input for max_run_duration - wrong data type",
+			input: json.RawMessage(`{
+				"max_run_duration": "3600"
+			}`),
+			errString: "schema validation failed: [max_run_duration: Invalid type. Expected: integer, given: string]",
+		},
+		{
+			name: "Invalid input for max_run_duration - below minimum",
+			input: json.RawMessage(`{
+				"max_run_duration": 29
+			}`),
+			errString: "max_run_duration: Must be greater than or equal to",
+		},
+		{
+			name: "Invalid input for max_run_duration - above maximum",
+			input: json.RawMessage(`{
+				"max_run_duration": 10368001
+			}`),
+			errString: "max_run_duration: Must be less than or equal to",
+		},
+		{
 			name: "Invalid input - additional property",
 			input: json.RawMessage(`{
 				"disksize": 127,
@@ -360,6 +405,13 @@ func TestMergeExtraSpecs(t *testing.T) {
 			name: "ValidExtraSpecsWithEnableBootDebugFalse",
 			extraSpecs: &extraSpecs{
 				EnableBootDebug: proto.Bool(false),
+			},
+		},
+		{
+			name: "ValidExtraSpecsWithSpot",
+			extraSpecs: &extraSpecs{
+				Spot:           true,
+				MaxRunDuration: 3600,
 			},
 		},
 		{
@@ -435,6 +487,9 @@ func TestMergeExtraSpecs(t *testing.T) {
 				expectedDisableUpdates = *tt.extraSpecs.DisableUpdates
 			}
 			assert.Equal(t, expectedDisableUpdates, spec.DisableUpdates, "expected DisableUpdates to be %t, got %t", expectedDisableUpdates, spec.DisableUpdates)
+
+			assert.Equal(t, tt.extraSpecs.Spot, spec.Spot, "expected Spot to be %t, got %t", tt.extraSpecs.Spot, spec.Spot)
+			assert.Equal(t, tt.extraSpecs.MaxRunDuration, spec.MaxRunDuration, "expected MaxRunDuration to be %d, got %d", tt.extraSpecs.MaxRunDuration, spec.MaxRunDuration)
 		})
 	}
 }
@@ -638,6 +693,21 @@ func TestExtraSpecsValidate(t *testing.T) {
 			wantErr: true,
 			errMsg:  "regional placement zones must belong to one region",
 		},
+		{
+			name: "Spot with max_run_duration",
+			specs: &extraSpecs{
+				Spot:           true,
+				MaxRunDuration: 3600,
+			},
+			wantErr: false,
+		},
+		{
+			name: "max_run_duration on a standard VM",
+			specs: &extraSpecs{
+				MaxRunDuration: 3600,
+			},
+			wantErr: false,
+		},
 	}
 
 	// Generate 62 keys for the "Too many custom labels" test
@@ -649,6 +719,85 @@ func TestExtraSpecsValidate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := tt.specs.Validate()
 			assert.Equal(t, tt.wantErr, err != nil, "expected error: %v, got: %v", tt.wantErr, err)
+		})
+	}
+}
+
+func TestGetRunnerSpecSpotExtraSpecs(t *testing.T) {
+	DefaultToolFetch = func(osType params.OSType, osArch params.OSArch, tools []params.RunnerApplicationDownload) (params.RunnerApplicationDownload, error) {
+		return params.RunnerApplicationDownload{}, nil
+	}
+	cfg := &config.Config{
+		Zone:         "europe-west1-d",
+		ProjectId:    "my-project",
+		NetworkID:    "my-network",
+		SubnetworkID: "my-subnetwork",
+	}
+
+	tests := []struct {
+		name                   string
+		extraSpecs             string
+		expectedSpot           bool
+		expectedMaxRunDuration int64
+		errString              string
+	}{
+		{
+			name:       "NoSpot",
+			extraSpecs: `{}`,
+		},
+		{
+			name:         "Spot",
+			extraSpecs:   `{"spot": true}`,
+			expectedSpot: true,
+		},
+		{
+			name:                   "SpotWithMaxRunDuration",
+			extraSpecs:             `{"spot": true, "max_run_duration": 3600}`,
+			expectedSpot:           true,
+			expectedMaxRunDuration: 3600,
+		},
+		{
+			name:                   "MaxRunDurationWithoutSpot",
+			extraSpecs:             `{"max_run_duration": 3600}`,
+			expectedMaxRunDuration: 3600,
+		},
+		{
+			name:                   "MaxRunDurationWithSpotFalse",
+			extraSpecs:             `{"spot": false, "max_run_duration": 3600}`,
+			expectedMaxRunDuration: 3600,
+		},
+		{
+			name:       "MaxRunDurationZero",
+			extraSpecs: `{"spot": true, "max_run_duration": 0}`,
+			errString:  "max_run_duration: Must be greater than or equal to",
+		},
+		{
+			name:       "MaxRunDurationBelowMinimum",
+			extraSpecs: `{"spot": true, "max_run_duration": 29}`,
+			errString:  "max_run_duration: Must be greater than or equal to",
+		},
+		{
+			name:       "MaxRunDurationAboveMaximum",
+			extraSpecs: `{"spot": true, "max_run_duration": 10368001}`,
+			errString:  "max_run_duration: Must be less than or equal to",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := params.BootstrapInstance{
+				Name:       "garm-instance",
+				ExtraSpecs: json.RawMessage(tt.extraSpecs),
+			}
+
+			runnerSpec, err := GetRunnerSpecFromBootstrapParams(cfg, data, "my-controller")
+			if tt.errString != "" {
+				require.ErrorContains(t, err, tt.errString)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedSpot, runnerSpec.Spot)
+			require.Equal(t, tt.expectedMaxRunDuration, runnerSpec.MaxRunDuration)
 		})
 	}
 }

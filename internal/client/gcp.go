@@ -207,6 +207,18 @@ func (g *GcpCli) CreateInstance(ctx context.Context, spec *spec.RunnerSpec) (*co
 		inst.Scheduling = spotScheduling()
 	}
 
+	if spec.MaxRunDuration > 0 {
+		if inst.Scheduling == nil {
+			inst.Scheduling = &computepb.Scheduling{}
+		}
+		// A run time limit needs a termination action on standard VMs. DELETE,
+		// as for Spot, so GARM sees the runner disappear.
+		inst.Scheduling.InstanceTerminationAction = proto.String("DELETE")
+		inst.Scheduling.MaxRunDuration = &computepb.Duration{
+			Seconds: proto.Int64(spec.MaxRunDuration),
+		}
+	}
+
 	if spec.BootstrapParams.OSType == params.Windows && len(spec.SSHKeys) > 0 {
 		inst.Metadata.Items = append(inst.Metadata.Items, &computepb.Items{
 			Key:   proto.String("enable-windows-ssh"),

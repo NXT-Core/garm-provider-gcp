@@ -165,6 +165,8 @@ type extraSpecs struct {
 	RegionalPlacement *RegionalPlacement `json:"regional_placement,omitempty" jsonschema:"description=Optional regional placement using the pool's existing flavor and image."`
 	// Spot provisioning
 	Spot bool `json:"spot,omitempty" jsonschema:"description=Create the VM with the SPOT provisioning model. Preempted instances are deleted."`
+	// Run time limit
+	MaxRunDuration int64 `json:"max_run_duration,omitempty" jsonschema:"description=Run time limit for the VM in seconds (30 to 10368000). Compute Engine deletes the VM when the limit is reached.,minimum=30,maximum=10368000"`
 	// The Cloudconfig struct from common package
 	cloudconfig.CloudConfigSpec
 }
@@ -234,6 +236,8 @@ type RunnerSpec struct {
 	RegionalPlacement *RegionalPlacement
 	// Spot provisioning
 	Spot bool
+	// Run time limit in seconds. Zero means no limit.
+	MaxRunDuration int64
 }
 
 func (r *RunnerSpec) MergeExtraSpecs(extraSpecs *extraSpecs) {
@@ -295,6 +299,9 @@ func (r *RunnerSpec) MergeExtraSpecs(extraSpecs *extraSpecs) {
 	}
 	if extraSpecs.Spot {
 		r.Spot = extraSpecs.Spot
+	}
+	if extraSpecs.MaxRunDuration > 0 {
+		r.MaxRunDuration = extraSpecs.MaxRunDuration
 	}
 }
 
