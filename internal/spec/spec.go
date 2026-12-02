@@ -124,6 +124,9 @@ func (e *extraSpecs) Validate() error {
 			return fmt.Errorf("network tag '%s' does not match requirements", tag)
 		}
 	}
+	if e.SpotFallback && !e.Spot {
+		return fmt.Errorf("spot_fallback requires spot")
+	}
 	if e.RegionalPlacement != nil {
 		if e.DisplayDevice {
 			return fmt.Errorf("regional_placement cannot be combined with display_device")
@@ -164,7 +167,8 @@ type extraSpecs struct {
 	// Regional placement options
 	RegionalPlacement *RegionalPlacement `json:"regional_placement,omitempty" jsonschema:"description=Optional regional placement using the pool's existing flavor and image."`
 	// Spot provisioning
-	Spot bool `json:"spot,omitempty" jsonschema:"description=Create the VM with the SPOT provisioning model. Preempted instances are deleted."`
+	Spot         bool `json:"spot,omitempty" jsonschema:"description=Create the VM with the SPOT provisioning model. Preempted instances are deleted."`
+	SpotFallback bool `json:"spot_fallback,omitempty" jsonschema:"description=Create a standard VM when Compute Engine has no Spot capacity for it. Requires spot."`
 	// Run time limit
 	MaxRunDuration int64 `json:"max_run_duration,omitempty" jsonschema:"description=Run time limit for the VM in seconds (30 to 10368000). Compute Engine deletes the VM when the limit is reached.,minimum=30,maximum=10368000"`
 	// The Cloudconfig struct from common package
@@ -236,6 +240,8 @@ type RunnerSpec struct {
 	RegionalPlacement *RegionalPlacement
 	// Spot provisioning
 	Spot bool
+	// A standard VM when Compute Engine has no Spot capacity.
+	SpotFallback bool
 	// Run time limit in seconds. Zero means no limit.
 	MaxRunDuration int64
 }
@@ -299,6 +305,9 @@ func (r *RunnerSpec) MergeExtraSpecs(extraSpecs *extraSpecs) {
 	}
 	if extraSpecs.Spot {
 		r.Spot = extraSpecs.Spot
+	}
+	if extraSpecs.SpotFallback {
+		r.SpotFallback = extraSpecs.SpotFallback
 	}
 	if extraSpecs.MaxRunDuration > 0 {
 		r.MaxRunDuration = extraSpecs.MaxRunDuration

@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+      - spot
   pull_request:
     branches:
       - main
+      - spot
 
 jobs:
   go-tests:

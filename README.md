@@ -211,6 +211,10 @@ To this end, this provider supports the following extra specs schema:
             "type": "boolean",
             "description": "Create the VM with the SPOT provisioning model. Preempted instances are deleted."
         },
+        "spot_fallback": {
+            "type": "boolean",
+            "description": "Create a standard VM when Compute Engine has no Spot capacity for it. Requires spot."
+        },
         "max_run_duration": {
             "type": "integer",
             "description": "Run time limit for the VM in seconds (30 to 10368000). Compute Engine deletes the VM when the limit is reached.",
@@ -277,4 +281,10 @@ To set them on an existing pool:
 
 ```bash
 garm-cli pool update --extra-specs='{"spot": true, "max_run_duration": 21600}' <POOL_ID>
+```
+
+Spot capacity can run out in a zone. With `"spot_fallback": true` next to `"spot": true`, the provider creates a standard VM when Compute Engine refuses a Spot VM for lack of capacity (`ZONE_RESOURCE_POOL_EXHAUSTED`, `REGION_RESOURCE_POOL_EXHAUSTED` or `POOL_CAPACITY_INSUFFICIENT`, each also with `_WITH_DETAILS`; see [Troubleshooting resource availability errors](https://cloud.google.com/compute/docs/troubleshooting/troubleshooting-resource-availability)). It is the same VM with the same name and run time limit, and it carries the label `spot_fallback=true`, so it shows in the audit log and on the bill. Quota and other errors fail the create as before. Each new runner tries Spot first.
+
+```bash
+garm-cli pool update --extra-specs='{"spot": true, "spot_fallback": true, "max_run_duration": 21600}' <POOL_ID>
 ```
