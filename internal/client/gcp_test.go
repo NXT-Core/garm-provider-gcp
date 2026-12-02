@@ -17,6 +17,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	compute "cloud.google.com/go/compute/apiv1"
@@ -368,6 +369,253 @@ func TestCreateInstanceRegionalSpotMaxRunDuration(t *testing.T) {
 	require.False(t, scheduling.GetAutomaticRestart())
 	require.Equal(t, "TERMINATE", scheduling.GetOnHostMaintenance())
 	require.EqualValues(t, 7200, scheduling.GetMaxRunDuration().GetSeconds())
+	mockClient.AssertExpectations(t)
+	mockRegionalClient.AssertExpectations(t)
+}
+
+// capacityError is the error the compute client returns for a failed operation
+// with this code.
+func capacityError(code string) error {
+	opErr := &computepb.Error{Errors: []*computepb.Errors{{
+		Code:    proto.String(code),
+		Message: proto.String("The zone does not have enough resources available to fulfill the request."),
+	}}}
+	err, _ := apierror.FromError(&googleapi.Error{
+		Code:    503,
+		Message: fmt.Sprintf("%s: %v", "Service Unavailable", opErr),
+	})
+	return err
+}
+
+func spotFallbackRunnerSpec(spotFallback bool) *spec.RunnerSpec {
+	return &spec.RunnerSpec{
+		Zone:           "europe-west3-a",
+		NetworkID:      "my-network",
+		SubnetworkID:   "my-subnetwork",
+		ControllerID:   "my-controller",
+		NicType:        "VIRTIO_NET",
+		DiskSize:       50,
+		CustomLabels:   map[string]string{"key1": "value1"},
+		Spot:           true,
+		SpotFallback:   spotFallback,
+		MaxRunDuration: 10800,
+		BootstrapParams: params.BootstrapInstance{
+			Name:   "garm-instance",
+			Flavor: "t2d-standard-4",
+			Image:  "projects/garm-testing/global/images/garm-image",
+			OSType: params.Linux,
+			OSArch: "amd64",
+		},
+	}
+}
+
+func TestCreateInstanceSpotFallback(t *testing.T) {
+	standardScheduling := &computepb.Scheduling{
+		InstanceTerminationAction: proto.String("DELETE"),
+		MaxRunDuration:            &computepb.Duration{Seconds: proto.Int64(10800)},
+	}
+	tests := []struct {
+		name         string
+		spotFallback bool
+		// The results of waiting on each insert operation, in order.
+		waitErrs    []error
+		wantInserts int
+		errString   string
+	}{
+		{
+			name:         "ZoneStockoutCreatesStandardInstance",
+			spotFallback: true,
+			waitErrs:     []error{capacityError("ZONE_RESOURCE_POOL_EXHAUSTED"), nil},
+			wantInserts:  2,
+		},
+		{
+			name:         "ZoneStockoutWithDetailsCreatesStandardInstance",
+			spotFallback: true,
+			waitErrs:     []error{capacityError("ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"), nil},
+			wantInserts:  2,
+		},
+		{
+			name:         "RegionStockoutWithDetailsCreatesStandardInstance",
+			spotFallback: true,
+			waitErrs:     []error{capacityError("REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"), nil},
+			wantInserts:  2,
+		},
+		{
+			name:         "PoolCapacityInsufficientCreatesStandardInstance",
+			spotFallback: true,
+			waitErrs:     []error{capacityError("POOL_CAPACITY_INSUFFICIENT"), nil},
+			wantInserts:  2,
+		},
+		{
+			name:        "StockoutWithoutSpotFallbackFails",
+			waitErrs:    []error{capacityError("ZONE_RESOURCE_POOL_EXHAUSTED")},
+			wantInserts: 1,
+			errString:   "ZONE_RESOURCE_POOL_EXHAUSTED",
+		},
+		{
+			name:         "QuotaErrorIsNoStockout",
+			spotFallback: true,
+			waitErrs:     []error{capacityError("QUOTA_EXCEEDED")},
+			wantInserts:  1,
+			errString:    "QUOTA_EXCEEDED",
+		},
+		{
+			name:         "StandardInstanceFailsToo",
+			spotFallback: true,
+			waitErrs:     []error{capacityError("ZONE_RESOURCE_POOL_EXHAUSTED"), capacityError("ZONE_RESOURCE_POOL_EXHAUSTED")},
+			wantInserts:  2,
+			errString:    "the standard instance failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockClient := new(MockGcpClient)
+			waits := 0
+			WaitOp = func(op *compute.Operation, ctx context.Context, opts ...gax.CallOption) error {
+				err := tt.waitErrs[waits]
+				waits++
+				return err
+			}
+			gcpCli := &GcpCli{
+				cfg: &config.Config{
+					Zone:         "europe-west3-a",
+					ProjectId:    "my-project",
+					NetworkID:    "my-network",
+					SubnetworkID: "my-subnetwork",
+				},
+				client: mockClient,
+			}
+			spec.DefaultCloudConfigFunc = func(bootstrapParams params.BootstrapInstance, tools params.RunnerApplicationDownload, runnerName string) (string, error) {
+				return "MockUserData", nil
+			}
+			// The provider reuses one instance resource, so keep a copy of each request.
+			var inserted []*computepb.Instance
+			mockClient.On("Insert", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				req := args.Get(1).(*computepb.InsertInstanceRequest)
+				inserted = append(inserted, proto.Clone(req.InstanceResource).(*computepb.Instance))
+			}).Return(&compute.Operation{}, nil)
+			runnerSpec := spotFallbackRunnerSpec(tt.spotFallback)
+
+			instance, err := gcpCli.CreateInstance(context.Background(), runnerSpec)
+
+			require.Len(t, inserted, tt.wantInserts)
+			require.Equal(t, "SPOT", inserted[0].GetScheduling().GetProvisioningModel())
+			require.NotContains(t, inserted[0].GetLabels(), "spot_fallback")
+			if tt.errString != "" {
+				require.ErrorContains(t, err, tt.errString)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, instance)
+			standard := inserted[1]
+			require.Equal(t, inserted[0].GetName(), standard.GetName())
+			require.True(t, proto.Equal(standardScheduling, standard.GetScheduling()), "unexpected scheduling: %v", standard.GetScheduling())
+			require.Equal(t, "true", standard.GetLabels()["spot_fallback"])
+			require.Equal(t, "value1", standard.GetLabels()["key1"])
+			require.NotContains(t, runnerSpec.CustomLabels, "spot_fallback", "the pool's labels must stay unchanged")
+		})
+	}
+}
+
+func TestCreateInstanceSpotFallbackOnRefusedInsert(t *testing.T) {
+	mockClient := new(MockGcpClient)
+	WaitOp = func(op *compute.Operation, ctx context.Context, opts ...gax.CallOption) error {
+		return nil
+	}
+	gcpCli := &GcpCli{
+		cfg: &config.Config{
+			Zone:         "europe-west3-a",
+			ProjectId:    "my-project",
+			NetworkID:    "my-network",
+			SubnetworkID: "my-subnetwork",
+		},
+		client: mockClient,
+	}
+	spec.DefaultCloudConfigFunc = func(bootstrapParams params.BootstrapInstance, tools params.RunnerApplicationDownload, runnerName string) (string, error) {
+		return "MockUserData", nil
+	}
+	var provisioning []string
+	record := func(args mock.Arguments) {
+		req := args.Get(1).(*computepb.InsertInstanceRequest)
+		provisioning = append(provisioning, req.InstanceResource.GetScheduling().GetProvisioningModel())
+	}
+	// Compute Engine can refuse the insert itself rather than fail its operation.
+	mockClient.On("Insert", mock.Anything, mock.Anything, mock.Anything).Run(record).
+		Return((*compute.Operation)(nil), capacityError("ZONE_RESOURCE_POOL_EXHAUSTED")).Once()
+	mockClient.On("Insert", mock.Anything, mock.Anything, mock.Anything).Run(record).
+		Return(&compute.Operation{}, nil).Once()
+
+	_, err := gcpCli.CreateInstance(context.Background(), spotFallbackRunnerSpec(true))
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"SPOT", ""}, provisioning)
+	mockClient.AssertExpectations(t)
+}
+
+func TestCreateInstanceRegionalSpotFallback(t *testing.T) {
+	mockClient := new(MockGcpClient)
+	mockRegionalClient := new(MockRegionalGcpClient)
+	waits := 0
+	WaitOp = func(op *compute.Operation, ctx context.Context, opts ...gax.CallOption) error {
+		waits++
+		if waits == 1 {
+			return capacityError("REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS")
+		}
+		return nil
+	}
+	gcpCli := &GcpCli{
+		cfg: &config.Config{
+			Zone:                    "europe-west3-a",
+			ProjectId:               "my-project",
+			NetworkID:               "my-network",
+			SubnetworkID:            "my-subnetwork",
+			EnableRegionalPlacement: true,
+		},
+		client:       mockClient,
+		regionClient: mockRegionalClient,
+	}
+	spec.DefaultCloudConfigFunc = func(bootstrapParams params.BootstrapInstance, tools params.RunnerApplicationDownload, runnerName string) (string, error) {
+		return "MockUserData", nil
+	}
+	notFound, _ := apierror.FromError(&googleapi.Error{Code: 404})
+	created := &computepb.Instance{
+		Name: proto.String("garm-instance"),
+		Labels: map[string]string{
+			"key1":                      "value1",
+			util.RegionalPlacementLabel: "true",
+			"spot_fallback":             "true",
+		},
+	}
+	var requests []*computepb.BulkInsertRegionInstanceRequest
+	inZone := func(zone string) any {
+		return mock.MatchedBy(func(req *computepb.GetInstanceRequest) bool { return req.GetZone() == zone })
+	}
+	// Each lookup searches both zones. Neither attempt finds an instance before its bulk insert; after the
+	// second, the instance is in europe-west3-a.
+	mockClient.On("Get", mock.Anything, inZone("europe-west3-a"), mock.Anything).Return((*computepb.Instance)(nil), notFound).Twice()
+	mockClient.On("Get", mock.Anything, inZone("europe-west3-b"), mock.Anything).Return((*computepb.Instance)(nil), notFound).Times(3)
+	mockRegionalClient.On("BulkInsert", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		requests = append(requests, proto.Clone(args.Get(1).(*computepb.BulkInsertRegionInstanceRequest)).(*computepb.BulkInsertRegionInstanceRequest))
+	}).Return(&compute.Operation{}, nil).Twice()
+	mockClient.On("Get", mock.Anything, inZone("europe-west3-a"), mock.Anything).Return(created, nil).Once()
+	runnerSpec := spotFallbackRunnerSpec(true)
+	runnerSpec.MaxRunDuration = 7200
+	runnerSpec.RegionalPlacement = &spec.RegionalPlacement{Zones: []string{"europe-west3-a", "europe-west3-b"}}
+
+	instance, err := gcpCli.CreateInstance(context.Background(), runnerSpec)
+
+	require.NoError(t, err)
+	require.Equal(t, created, instance)
+	require.Len(t, requests, 2)
+	spot := requests[0].BulkInsertInstanceResourceResource.InstanceProperties
+	standard := requests[1].BulkInsertInstanceResourceResource.InstanceProperties
+	require.Equal(t, "SPOT", spot.GetScheduling().GetProvisioningModel())
+	require.Empty(t, standard.GetScheduling().GetProvisioningModel())
+	require.Equal(t, "DELETE", standard.GetScheduling().GetInstanceTerminationAction())
+	require.EqualValues(t, 7200, standard.GetScheduling().GetMaxRunDuration().GetSeconds())
+	require.Equal(t, "true", standard.GetLabels()["spot_fallback"])
+	require.NotEqual(t, requests[0].GetRequestId(), requests[1].GetRequestId())
 	mockClient.AssertExpectations(t)
 	mockRegionalClient.AssertExpectations(t)
 }

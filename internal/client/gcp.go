@@ -18,7 +18,9 @@ package client
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
+	"strings"
 
 	compute "cloud.google.com/go/compute/apiv1"
 	"cloud.google.com/go/compute/apiv1/computepb"
@@ -38,7 +40,18 @@ const (
 	linuxUserData        string = "user-data"
 	windowsStartupScript string = "sysprep-specialize-script-ps1"
 	accessConfigType     string = "ONE_TO_ONE_NAT"
+	// spotFallbackLabel marks a standard instance created because Spot had no capacity.
+	spotFallbackLabel string = "spot_fallback"
 )
+
+// capacityErrorCodes are the codes Compute Engine returns when a zone or region
+// has no capacity for an instance, as for a Spot stockout. Each also matches its
+// _WITH_DETAILS variant. Quota errors are not among them.
+var capacityErrorCodes = []string{
+	"ZONE_RESOURCE_POOL_EXHAUSTED",
+	"REGION_RESOURCE_POOL_EXHAUSTED",
+	"POOL_CAPACITY_INSUFFICIENT",
+}
 
 var (
 	WaitOp           = (*compute.Operation).Wait
@@ -203,21 +216,11 @@ func (g *GcpCli) CreateInstance(ctx context.Context, spec *spec.RunnerSpec) (*co
 		inst.NetworkInterfaces[0].AccessConfigs = nil
 	}
 
+	var provisioning *computepb.Scheduling
 	if spec.Spot {
-		inst.Scheduling = spotScheduling()
+		provisioning = spotScheduling()
 	}
-
-	if spec.MaxRunDuration > 0 {
-		if inst.Scheduling == nil {
-			inst.Scheduling = &computepb.Scheduling{}
-		}
-		// A run time limit needs a termination action on standard VMs. DELETE,
-		// as for Spot, so GARM sees the runner disappear.
-		inst.Scheduling.InstanceTerminationAction = proto.String("DELETE")
-		inst.Scheduling.MaxRunDuration = &computepb.Duration{
-			Seconds: proto.Int64(spec.MaxRunDuration),
-		}
-	}
+	inst.Scheduling = withRunLimit(provisioning, spec.MaxRunDuration)
 
 	if spec.BootstrapParams.OSType == params.Windows && len(spec.SSHKeys) > 0 {
 		inst.Metadata.Items = append(inst.Metadata.Items, &computepb.Items{
@@ -229,6 +232,26 @@ func (g *GcpCli) CreateInstance(ctx context.Context, spec *spec.RunnerSpec) (*co
 			Value: proto.String("googet -noconfirm=true install google-compute-engine-ssh"),
 		})
 	}
+
+	created, err := g.insertInstance(ctx, spec, inst)
+	if err == nil || !spec.Spot || !spec.SpotFallback || !isCapacityError(err) {
+		return created, err
+	}
+	// No Spot capacity: the same VM as a standard one. The label shows the
+	// fallback in the audit log and on the bill.
+	inst.Scheduling = withRunLimit(nil, spec.MaxRunDuration)
+	inst.Labels = maps.Clone(inst.Labels)
+	inst.Labels[spotFallbackLabel] = "true"
+	created, fallbackErr := g.insertInstance(ctx, spec, inst)
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("no spot capacity (%w), and the standard instance failed: %w", err, fallbackErr)
+	}
+	return created, nil
+}
+
+// insertInstance creates the instance in the configured zone, or in one of the
+// regional placement zones.
+func (g *GcpCli) insertInstance(ctx context.Context, spec *spec.RunnerSpec, inst *computepb.Instance) (*computepb.Instance, error) {
 	if spec.RegionalPlacement != nil {
 		return g.createRegionalInstance(ctx, spec, inst)
 	}
@@ -398,6 +421,36 @@ func (g *GcpCli) StartInstance(ctx context.Context, instance string) error {
 	}
 
 	return nil
+}
+
+// withRunLimit adds the run time limit to the scheduling options, creating them
+// when there are none. Without a limit they are returned unchanged.
+func withRunLimit(scheduling *computepb.Scheduling, maxRunDuration int64) *computepb.Scheduling {
+	if maxRunDuration <= 0 {
+		return scheduling
+	}
+	if scheduling == nil {
+		scheduling = &computepb.Scheduling{}
+	}
+	// A run time limit needs a termination action on standard VMs. DELETE, as
+	// for Spot, so GARM sees the runner disappear.
+	scheduling.InstanceTerminationAction = proto.String("DELETE")
+	scheduling.MaxRunDuration = &computepb.Duration{
+		Seconds: proto.Int64(maxRunDuration),
+	}
+	return scheduling
+}
+
+// isCapacityError reports whether Compute Engine refused the instance for lack
+// of capacity. A failed operation carries its error codes in the error text.
+func isCapacityError(err error) bool {
+	message := err.Error()
+	for _, code := range capacityErrorCodes {
+		if strings.Contains(message, code) {
+			return true
+		}
+	}
+	return false
 }
 
 // spotScheduling returns the scheduling options for a Spot VM. Preempted

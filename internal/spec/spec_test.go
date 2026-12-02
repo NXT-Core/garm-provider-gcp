@@ -54,6 +54,7 @@ func TestJsonSchemaValidation(t *testing.T) {
 				"enable_boot_debug": true,
 				"disable_updates": false,
 				"spot": true,
+				"spot_fallback": true,
 				"max_run_duration": 3600,
 				"runner_install_template": "IyEvYmluL2Jhc2gKZWNobyBJbnN0YWxsaW5nIHJ1bm5lci4uLg==", "pre_install_scripts": {"setup.sh": "IyEvYmluL2Jhc2gKZWNobyBTZXR1cCBzY3JpcHQuLi4="}, "extra_context": {"key": "value"}
 				}`),
@@ -208,6 +209,14 @@ func TestJsonSchemaValidation(t *testing.T) {
 			errString: "",
 		},
 		{
+			name: "Specs with spot and spot_fallback",
+			input: json.RawMessage(`{
+				"spot": true,
+				"spot_fallback": true
+			}`),
+			errString: "",
+		},
+		{
 			name: "Invalid input for display_device - wrong data type",
 			input: json.RawMessage(`{
 				"display_device": "true"
@@ -313,6 +322,13 @@ func TestJsonSchemaValidation(t *testing.T) {
 			errString: "schema validation failed: [spot: Invalid type. Expected: boolean, given: string]",
 		},
 		{
+			name: "Invalid input for spot_fallback - wrong data type",
+			input: json.RawMessage(`{
+				"spot_fallback": "true"
+			}`),
+			errString: "schema validation failed: [spot_fallback: Invalid type. Expected: boolean, given: string]",
+		},
+		{
 			name: "Invalid input for max_run_duration - wrong data type",
 			input: json.RawMessage(`{
 				"max_run_duration": "3600"
@@ -411,6 +427,7 @@ func TestMergeExtraSpecs(t *testing.T) {
 			name: "ValidExtraSpecsWithSpot",
 			extraSpecs: &extraSpecs{
 				Spot:           true,
+				SpotFallback:   true,
 				MaxRunDuration: 3600,
 			},
 		},
@@ -489,6 +506,7 @@ func TestMergeExtraSpecs(t *testing.T) {
 			assert.Equal(t, expectedDisableUpdates, spec.DisableUpdates, "expected DisableUpdates to be %t, got %t", expectedDisableUpdates, spec.DisableUpdates)
 
 			assert.Equal(t, tt.extraSpecs.Spot, spec.Spot, "expected Spot to be %t, got %t", tt.extraSpecs.Spot, spec.Spot)
+			assert.Equal(t, tt.extraSpecs.SpotFallback, spec.SpotFallback, "expected SpotFallback to be %t, got %t", tt.extraSpecs.SpotFallback, spec.SpotFallback)
 			assert.Equal(t, tt.extraSpecs.MaxRunDuration, spec.MaxRunDuration, "expected MaxRunDuration to be %d, got %d", tt.extraSpecs.MaxRunDuration, spec.MaxRunDuration)
 		})
 	}
@@ -708,6 +726,22 @@ func TestExtraSpecsValidate(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "Spot with spot_fallback",
+			specs: &extraSpecs{
+				Spot:         true,
+				SpotFallback: true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "spot_fallback without spot",
+			specs: &extraSpecs{
+				SpotFallback: true,
+			},
+			wantErr: true,
+			errMsg:  "spot_fallback requires spot",
+		},
 	}
 
 	// Generate 62 keys for the "Too many custom labels" test
@@ -738,6 +772,7 @@ func TestGetRunnerSpecSpotExtraSpecs(t *testing.T) {
 		name                   string
 		extraSpecs             string
 		expectedSpot           bool
+		expectedSpotFallback   bool
 		expectedMaxRunDuration int64
 		errString              string
 	}{
@@ -765,6 +800,17 @@ func TestGetRunnerSpecSpotExtraSpecs(t *testing.T) {
 			name:                   "MaxRunDurationWithSpotFalse",
 			extraSpecs:             `{"spot": false, "max_run_duration": 3600}`,
 			expectedMaxRunDuration: 3600,
+		},
+		{
+			name:                 "SpotWithSpotFallback",
+			extraSpecs:           `{"spot": true, "spot_fallback": true}`,
+			expectedSpot:         true,
+			expectedSpotFallback: true,
+		},
+		{
+			name:       "SpotFallbackWithoutSpot",
+			extraSpecs: `{"spot_fallback": true}`,
+			errString:  "spot_fallback requires spot",
 		},
 		{
 			name:       "MaxRunDurationZero",
@@ -797,6 +843,7 @@ func TestGetRunnerSpecSpotExtraSpecs(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tt.expectedSpot, runnerSpec.Spot)
+			require.Equal(t, tt.expectedSpotFallback, runnerSpec.SpotFallback)
 			require.Equal(t, tt.expectedMaxRunDuration, runnerSpec.MaxRunDuration)
 		})
 	}
