@@ -1,0 +1,13 @@
+# Protected paths only (CI/CD plan A2, NXT-1624): CI, the build and release scripts, the image, tests and
+# dependencies need a code owner. No catch-all line, so any second person approves the rest. The owner is the
+# team code-owners, whose members are kept in GitHub. Matthias is in it so the Managing Director's hotfix
+# approval works everywhere (System Development Policy §5).
+/.github/     @NXT-Core/code-owners
+/CODEOWNERS   @NXT-Core/code-owners
+/Dockerfile   @NXT-Core/code-owners
+/Makefile     @NXT-Core/code-owners
+/scripts/     @NXT-Core/code-owners
+/go.mod       @NXT-Core/code-owners
+/go.sum       @NXT-Core/code-owners
+/vendor/      @NXT-Core/code-owners
+*_test.go     @NXT-Core/code-owners
