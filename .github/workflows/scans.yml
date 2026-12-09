@@ -39,13 +39,13 @@ jobs:
           echo "${SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" version
-      # A pull request reads its merge commit's history; a push to spot reads every branch.
-      # --redact keeps a secret out of the log, which anyone can read here.
+      # A pull request reads its merge commit's history; a push to spot reads every branch. --verbose names the
+      # file, commit and rule of a finding in the log; --redact keeps the secret itself out.
       - name: Scan
         run: |
           log_opts=()
           [ "$GITHUB_EVENT_NAME" = pull_request ] && log_opts=(--log-opts="--full-history --diff-filter=tuxdb HEAD")
-          if ! "$RUNNER_TEMP/gitleaks" git . "${log_opts[@]}" --no-banner --redact --exit-code 1; then
+          if ! "$RUNNER_TEMP/gitleaks" git . "${log_opts[@]}" --no-banner --redact --verbose --exit-code 1; then
             echo "::error::Secrets found. Rotate them first: removing the commit does not invalidate a pushed credential."
             exit 1
           fi
