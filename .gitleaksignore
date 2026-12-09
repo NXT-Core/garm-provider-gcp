@@ -1,0 +1,4 @@
+# Findings gitleaks reports that are not secrets, by fingerprint, with the reason (Scans workflow).
+# A documentation example in Google's vendored Compute SDK, from upstream's first commit: "rawKey" is base64 for
+# "Hello good butter". A later vendor update removed the line; the old commit keeps it.
+fc123dd0334e5569e74280e135b9214f2f0ecf4d:vendor/cloud.google.com/go/compute/apiv1/computepb/compute.pb.go:generic-api-key:31504
