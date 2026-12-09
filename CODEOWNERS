@@ -1,7 +1,9 @@
-# Protected paths only (CI/CD plan A2, NXT-1624): CI, the build and release scripts, the image, tests and
-# dependencies need a code owner. No catch-all line, so any second person approves the rest. The owner is the
-# team code-owners, whose members are kept in GitHub. Matthias is in it so the Managing Director's hotfix
-# approval works everywhere (System Development Policy §5).
+# Every file has a code owner (System Development Policy v1.1 §1), so every pull request into spot needs a
+# code-owner approval. The owner is the team code-owners, whose members are kept in GitHub. Matthias is in it so
+# the Managing Director's hotfix approval works everywhere (System Development Policy §5). The lines after the
+# catch-all name the protected paths (CI/CD plan A2, NXT-1624) with the same owner; they stay so a path can get
+# its own owner later.
+*             @NXT-Core/code-owners
 /.github/     @NXT-Core/code-owners
 /CODEOWNERS   @NXT-Core/code-owners
 /Dockerfile   @NXT-Core/code-owners
