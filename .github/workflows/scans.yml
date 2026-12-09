@@ -1,0 +1,77 @@
+name: Scans
+
+# gitleaks and Semgrep on every pull request into spot and every push to it, so `secrets / gitleaks` and
+# `sast / semgrep` are checks by name: the required-checks ruleset for spot asks for them (System Development
+# Policy v1.1, sections 2 and 6). main stays a plain mirror of upstream (#3) and gets neither.
+#
+# The steps are nxt-devkit v1.2.0's gitleaks and semgrep actions (commit 4a7b898), written out here: this
+# repository is public, and GitHub lets a public repository call no workflow or action of the private
+# nxt-devkit ("workflow was not found"). Versions, hashes and flags are devkit's; a devkit release that changes
+# them is copied here by hand.
+
+on:
+  pull_request:
+    branches: [spot]
+  push:
+    branches: [spot]
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    name: secrets / gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The whole history: a secret removed in a later commit still lives in the blob.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks 8.30.1
+        env:
+          VERSION: "8.30.1"
+          SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" version
+      # A pull request reads its merge commit's history; a push to spot reads every branch.
+      # --redact keeps a secret out of the log, which anyone can read here.
+      - name: Scan
+        run: |
+          log_opts=()
+          [ "$GITHUB_EVENT_NAME" = pull_request ] && log_opts=(--log-opts="--full-history --diff-filter=tuxdb HEAD")
+          if ! "$RUNNER_TEMP/gitleaks" git . "${log_opts[@]}" --no-banner --redact --exit-code 1; then
+            echo "::error::Secrets found. Rotate them first: removing the commit does not invalidate a pushed credential."
+            exit 1
+          fi
+
+  sast:
+    name: sast / semgrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Semgrep 1.178.0
+        run: |
+          set -euo pipefail
+          pipx install "semgrep==1.178.0"
+          semgrep --version
+      # p/default, every severity in the log; ERROR, CRITICAL and HIGH fail the job. A false positive is silenced
+      # next to its line: `// nosemgrep: <rule-id> <why>`.
+      - name: Scan
+        run: |
+          set -euo pipefail
+          semgrep scan --config p/default --metrics=off --quiet --json-output="$RUNNER_TEMP/semgrep.json"
+          report="$RUNNER_TEMP/semgrep.json"
+          jq -r '.results[] | "\(.extra.severity)\t\(.path):\(.start.line)\t\(.check_id)"' "$report" | sort
+          blocking='select(.extra.severity | IN("ERROR", "CRITICAL", "HIGH"))'
+          total=$(jq '.results | length' "$report")
+          errors=$(jq "[.results[] | $blocking] | length" "$report")
+          echo "Semgrep: $total findings, $errors blocking." >> "$GITHUB_STEP_SUMMARY"
+          jq -r ".results[] | $blocking"' | "::error file=\(.path),line=\(.start.line)::\(.check_id): \(.extra.message | split("\n")[0])"' "$report"
+          [ "$errors" -eq 0 ]
